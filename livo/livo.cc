@@ -171,92 +171,123 @@ void LIVO::Process() {
   }
 }
 
+/**
+ * [功能描述]：同步多传感器输入消息（IMU、激光雷达、相机），将时间对齐的传感器数据打包到sync_package_中
+ * @return 返回true表示成功同步并打包数据；返回false表示数据不足或未准备好
+ */
 bool LIVO::SynchronousInputMsgs() {
+  // 使用互斥锁保护共享缓冲区，防止多线程竞争
   std::lock_guard<std::mutex> lock(mtx_buffer_);
+  
+  // 静态变量标记是否首次处理IMU和相机数据
   static bool first_imu = true;
   static bool first_cam = true;
-  double lidar_msg_time = -1.;
-  double img_msg_time = -1.;
-  double update_time = -1;
+  
+  // 记录各传感器消息的时间戳
+  double lidar_msg_time = -1.;   // 激光雷达消息时间戳
+  double img_msg_time = -1.;     // 图像消息时间戳
+  double update_time = -1;       // 最终的更新时间戳，用于同步各传感器
+  
+  // 检查同步包是否已有数据，若有则返回false（需要先处理完当前包）
   if (!sync_package_.imu_msgs.empty() || sync_package_.points_msg != nullptr ||
       sync_package_.img_msg != nullptr) {
     return false;
   }
-  // process first imu
+  
+  // ==================== 第一步：处理首次IMU数据 ====================
+  // 确保IMU和点云缓冲区不为空
   if (imu_buffer_.empty()) {
     return false;
   } else if (point_buffer_.empty()) {
     return false;
   } else if (first_imu) {
+    // 首次IMU处理：丢弃所有时间戳早于首个IMU的点云数据
     while (!point_buffer_.empty()) {
       if (point_buffer_.front().time >
           imu_buffer_.front()->header.stamp.toSec()) {
-        first_imu = false;
+        first_imu = false;  // 找到第一个晚于IMU的点云，标记首次处理完成
         break;
       }
-      point_buffer_.pop_front();
+      point_buffer_.pop_front();  // 丢弃早期点云数据
     }
     if (point_buffer_.empty()) return false;
   }
-  // process cam
+  
+  // ==================== 第二步：处理相机数据 ====================
+  // 判断是否使用激光雷达时间作为基准（首帧激光雷达或无相机）
   if (sync_package_.first_lidar || cam_handler_ == nullptr) {
+    // 使用激光雷达时间作为更新时间
     lidar_msg_time = point_buffer_.front().timebase;
+    // 检查IMU数据是否足够（最新IMU时间必须晚于激光雷达时间）
     if (imu_buffer_.back()->header.stamp.toSec() < lidar_msg_time) {
       sync_package_.clear();
       return false;
     }
     update_time = lidar_msg_time;
-    sync_package_.first_lidar = false;
+    sync_package_.first_lidar = false;  // 标记首帧激光雷达已处理
   } else {
+    // 使用相机时间作为基准
     if (first_cam) {
+      // 首次相机处理：丢弃所有时间戳早于首个点云的图像数据
       while (!img_buffer_.empty()) {
         if (img_buffer_.front()->header.stamp.toSec() > point_buffer_.front().time) {
-          first_cam = false;
+          first_cam = false;  // 找到第一个晚于点云的图像，标记首次处理完成
           break;
         }
-        img_buffer_.pop_front();
+        img_buffer_.pop_front();  // 丢弃早期图像数据
       }
     }
+    // 检查图像缓冲区是否为空
     if (img_buffer_.empty()) {
       sync_package_.clear();
       return false;
     }
     img_msg_time = img_buffer_.front()->header.stamp.toSec();
+    // 检查IMU和点云数据是否足够（最新数据时间必须晚于图像时间）
     if (imu_buffer_.back()->header.stamp.toSec() < img_msg_time ||
         point_buffer_.back().time < img_msg_time) {
       sync_package_.clear();
       return false;
     }
+    // 取出当前图像并从缓冲区移除
     sync_package_.img_msg = img_buffer_.front();
     img_buffer_.pop_front();
-    update_time = img_msg_time;
+    update_time = img_msg_time;  // 使用图像时间作为更新时间
   }
-  // process lidar
-  assert(update_time > 0.);
+  
+  // ==================== 第三步：处理激光雷达点云数据 ====================
+  assert(update_time > 0.);  // 确保更新时间有效
   sync_package_.points_msg.reset(new LiDARCloud);
+  // 收集所有时间戳不晚于update_time的点云数据
   while (!point_buffer_.empty()) {
     if (point_buffer_.front().time > update_time) {
-      break;
+      break;  // 遇到晚于更新时间的点云，停止收集
     }
     sync_package_.points_msg->emplace_back(point_buffer_.front());
     point_buffer_.pop_front();
   }
+  // 如果没有图像消息，则使用最后一个点云的时间作为更新时间
   if (img_msg_time < 0.) {
     update_time = sync_package_.points_msg->back().time;
   }
-  // process imu
+  
+  // ==================== 第四步：处理IMU数据 ====================
+  // 收集所有时间戳不晚于update_time的IMU数据（至少包含一个等于或晚于update_time的IMU）
   while (!imu_buffer_.empty()) {
     sync_package_.imu_msgs.emplace_back(imu_buffer_.front());
     if (imu_buffer_.front()->header.stamp.toSec() >= update_time) {
-      break;
+      break;  // 确保至少有一个IMU时间戳晚于或等于更新时间
     }
     imu_buffer_.pop_front();
   }
 
+  // ==================== 第五步：验证并返回结果 ====================
+  // 检查点云数据是否为空，若为空则同步失败
   if (sync_package_.points_msg->empty()) {
     sync_package_.clear();
     return false;
   }
+  // 输出同步信息日志
   LOG(INFO) << "SynchronousInputMsgs, " << std::fixed << sync_package_.points_msg->back().time
             << ", [image]: " << img_msg_time
             << ", [update]: " << update_time
@@ -264,127 +295,187 @@ bool LIVO::SynchronousInputMsgs() {
             << ", [imu]: " << sync_package_.imu_msgs.size()
             << ", [imus]: " << sync_package_.imu_msgs.front()->header.stamp.toSec()
             << " -> " << sync_package_.imu_msgs.back()->header.stamp.toSec();
-  return true;
+  return true;  // 同步成功
 }
 
+/**
+ * [功能描述]：IESKF（迭代扩展卡尔曼滤波）处理函数，融合IMU、激光雷达和相机数据进行状态估计和地图更新
+ * @return 返回true表示处理成功；返回false表示数据不足或跳过处理
+ * 
+ * 主要流程：
+ * 1. 初始化检查和点云预处理
+ * 2. IMU预测传播
+ * 3. 激光雷达观测更新（迭代ESKF）
+ * 4. 相机观测更新（多层光度优化）
+ * 5. 地图增量更新
+ * 6. 发布里程计和地图信息
+ */
 bool LIVO::IeskfProcess() {
+  // 检查IMU消息是否为空
   if (sync_package_.imu_msgs.empty()) return false;
+  
+  // 跳过第一帧数据包（用于初始化）
   if (first_package_) {
     first_package_ = false;
     sync_package_.clear();
     return false;
   }
+  
+  // ==================== 第一步：视觉未启动前的点云预处理 ====================
+  // 在视觉模块启动前，过滤掉距离传感器过近的点云（避免自车点云干扰）
   if (!start_visual_) {
     LiDARCloud::Ptr filter_points{new LiDARCloud()};
     filter_points->reserve(sync_package_.points_msg->size());
+    // 过滤距离小于1.5米的点云
     for (const auto& pt : sync_package_.points_msg->points) {
-      if (std::hypot(pt.x, pt.y, pt.z) < 1.5) continue;
+      if (std::hypot(pt.x, pt.y, pt.z) < 1.5) continue;  // 计算欧氏距离并过滤近点
       filter_points->emplace_back(pt);
     }
     sync_package_.points_msg = filter_points;
+    // 当位置估计移动超过初始化距离后，启动视觉模块
     if (x_.pos.norm() > init_distance_) start_visual_ = true;
   }
 
+  // ==================== 第二步：确定更新时间戳 ====================
+  // 根据是否有图像消息，选择更新时间（有图像用图像时间，否则用点云时间）
   double update_time = sync_package_.img_msg == nullptr
                            ? sync_package_.points_msg->back().time
                            : sync_package_.img_msg->header.stamp.toSec();
+  
+  // ==================== 第三步：遍历IMU消息进行预测和更新 ====================
   for (int32_t i = 0; i < sync_package_.imu_msgs.size(); ++i) {
     const auto& cur_imu_msg = sync_package_.imu_msgs.at(i);
     const double imu_msg_time = cur_imu_msg->header.stamp.toSec();
+    
+    // 情况1：IMU未初始化完成
     if (!imu_handler_->ImuInit(cur_imu_msg, &x_, &cov_)) {
       sync_package_.imu_states.clear();
       cur_sensor_timestamp_ = imu_msg_time;
+      // 保存当前IMU状态到状态队列
       imu_handler_->InsertImuState(cur_imu_msg, x_, cov_, imu_msg_time,
                                    &sync_package_.imu_states);
-    } else if (imu_msg_time <= update_time) {
+    } 
+    // 情况2：IMU时间早于或等于更新时间，进行正常的IMU预测传播
+    else if (imu_msg_time <= update_time) {
       cur_sensor_timestamp_ = imu_msg_time;
+      // IMU预测：更新状态x_和协方差cov_
       imu_handler_->ImuPredict(imu_msg_time, true, cur_imu_msg, &x_,
                                &cov_, &sync_package_.imu_states);
       LOG(INFO) << "  [imu propagation]: " << std::fixed << imu_msg_time;
-    } else {
+    } 
+    // 情况3：IMU时间晚于更新时间，需要在更新时间点进行观测更新
+    else {
       cur_sensor_timestamp_ = update_time;
+      // 将IMU预测到更新时间点（插值预测）
       imu_handler_->ImuPredict(update_time, false, cur_imu_msg, &x_,
                                &cov_, &sync_package_.imu_states);
       LOG(INFO) << "  [ieskd update]: " << std::fixed << update_time;
 
+      // ==================== 第四步：输入激光雷达和相机数据 ====================
+      // 将点云数据和IMU状态队列输入到激光雷达处理器
       lidar_handler_->InputScan(sync_package_.points_msg, sync_package_.imu_states, x_);
+      // 如果有相机，将图像和世界坐标系点云输入到相机处理器
       if (cam_handler_) {
         cam_handler_->InputImage(sync_package_.img_msg, lidar_handler_->scan_world(), x_);
       }
+      
+      // ==================== 第五步：地图初始化阶段 ====================
+      // 在地图为空或初始化次数未达标时，直接进行地图增量更新（不进行IESKF更新）
       if (map_->empty() || map_init_iter_ < map_init_times_) {
         HybridCloud::Ptr hybrid_cloud = lidar_handler_->MapIncremental(x_);
+        // 如果有相机，将点云渲染到图像平面
         if (cam_handler_ != nullptr) cam_handler_->RenderScan(x_, hybrid_cloud);
-        map_->InsertPoints(hybrid_cloud);
+        map_->InsertPoints(hybrid_cloud);  // 插入点云到地图
         ++map_init_iter_;
         ++i;
-        continue;
+        continue;  // 跳过IESKF更新，进入下一个IMU消息
       } else {
-        sync_package_.first_lidar = false;
+        sync_package_.first_lidar = false;  // 标记地图初始化完成
       }
 
-      const int32_t lidar_iter_times = lidar_handler_->iter_times();
-      const int32_t cam_iter_times = cam_handler_ != nullptr ? cam_handler_->iter_times() : 0;
-      const int32_t optic_layers = cam_handler_ != nullptr ? cam_handler_->optical_layers() : 0;
-      Eigen::MatrixXf h_lidar, h_cam;  // hessian: n*6 (rot pos)
-      Eigen::VectorXf r_lidar, r_cam;
-      Eigen::VectorXf c_lidar, c_cam;
+      // ==================== 第六步：准备IESKF迭代参数 ====================
+      const int32_t lidar_iter_times = lidar_handler_->iter_times();  // 激光雷达迭代次数
+      const int32_t cam_iter_times = cam_handler_ != nullptr ? cam_handler_->iter_times() : 0;  // 相机迭代次数
+      const int32_t optic_layers = cam_handler_ != nullptr ? cam_handler_->optical_layers() : 0;  // 光度金字塔层数
+      // 定义雅可比矩阵（h）、残差向量（r）和协方差向量（c）
+      Eigen::MatrixXf h_lidar, h_cam;  // 雅可比矩阵：n*6（旋转3维 + 位置3维）
+      Eigen::VectorXf r_lidar, r_cam;  // 残差向量
+      Eigen::VectorXf c_lidar, c_cam;  // 协方差对角元素
 
-      predict_x_ = x_;
-      predict_cov_ = cov_;
+      // ==================== 第七步：激光雷达IESKF迭代更新 ====================
+      predict_x_ = x_;      // 保存预测状态
+      predict_cov_ = cov_;  // 保存预测协方差
+      // 迭代优化激光雷达观测
       for (int32_t liter = 0; liter < lidar_iter_times; ++liter) {
+        // 计算激光雷达观测的雅可比矩阵、残差和协方差
         if (lidar_handler_->Observation(x_, true, &h_lidar, &r_lidar, &c_lidar)) {
           const auto& t1 = omp_get_wtime();
-          IeskfUpdate(h_lidar, r_lidar, c_lidar);
+          IeskfUpdate(h_lidar, r_lidar, c_lidar);  // IESKF更新状态x_和协方差cov_
           const auto& t2 = omp_get_wtime();
-          t_ieskf += (t2 - t1) * 1000.;
+          t_ieskf += (t2 - t1) * 1000.;  // 累计IESKF更新耗时（毫秒）
         }
       }
 
+      // ==================== 第八步：激光雷达地图增量更新 ====================
       const auto& t_lid_map_inc_begin = omp_get_wtime();
+      // 根据更新后的状态生成混合点云（点云+线特征）
       HybridCloud::Ptr hybrid_cloud = lidar_handler_->MapIncremental(x_);
       const auto& t_lid_map_inc_end = omp_get_wtime();
-      t_map_inc += (t_lid_map_inc_end - t_lid_map_inc_begin) * 1000.;
+      t_map_inc += (t_lid_map_inc_end - t_lid_map_inc_begin) * 1000.;  // 累计地图增量耗时（毫秒）
 
-      predict_x_ = x_;
-      predict_cov_ = cov_;
+      // ==================== 第九步：相机IESKF多层迭代更新 ====================
+      predict_x_ = x_;      // 保存预测状态
+      predict_cov_ = cov_;  // 保存预测协方差
+      // 从粗到细遍历光度金字塔层级（从最高层到最低层）
       for (int32_t layer = optic_layers - 1; layer >= 0; --layer) {
+        // 在每一层进行多次迭代优化
         for (int32_t citer = 0; citer < cam_iter_times; ++citer) {
+          // 计算相机观测的雅可比矩阵、残差和协方差
           if (cam_handler_ != nullptr &&
               cam_handler_->Observation(x_, layer, &h_cam, &r_cam, &c_cam)) {
             const auto& t1 = omp_get_wtime();
-            IeskfUpdate(h_cam, r_cam, c_cam);
+            IeskfUpdate(h_cam, r_cam, c_cam);  // IESKF更新状态x_和协方差cov_
             const auto& t2 = omp_get_wtime();
-            t_ieskf += (t2 - t1) * 1000.;
+            t_ieskf += (t2 - t1) * 1000.;  // 累计IESKF更新耗时（毫秒）
           }
         }
       }
 
+      // ==================== 第十步：相机地图增量更新 ====================
       const auto& t_cam_map_inc_begin = omp_get_wtime();
+      // 将混合点云渲染到图像平面，建立点云与像素的对应关系
       if (cam_handler_ != nullptr) cam_handler_->RenderScan(x_, hybrid_cloud);
-      map_->InsertPoints(hybrid_cloud);
+      map_->InsertPoints(hybrid_cloud);  // 插入几何点云到地图
+      // 提取并插入视觉特征（光度信息）到地图
       if (cam_handler_ != nullptr) {
         VoxelVisualPtr vis_cloud = cam_handler_->MapIncremental(x_, hybrid_cloud);
-        map_->InsertVisFeats(vis_cloud);
+        map_->InsertVisFeats(vis_cloud);  // 插入视觉特征到体素地图
       }
       const auto& t_cam_map_inc_end = omp_get_wtime();
-      t_map_inc += (t_cam_map_inc_end - t_cam_map_inc_begin) * 1000.;
+      t_map_inc += (t_cam_map_inc_end - t_cam_map_inc_begin) * 1000.;  // 累计地图增量耗时（毫秒）
 
+      // ==================== 第十一步：更新IMU状态队列 ====================
       sync_package_.imu_states.clear();
+      // 在更新时间点插入新的IMU状态
       imu_handler_->InsertImuState(cur_imu_msg, x_, cov_, update_time,
                                    &sync_package_.imu_states);
 
-      lidar_handler_->Publish();
-      if (cam_handler_) cam_handler_->Publish();
-      PublishPath();
-      PublishOdometry();
-      PublishHybridMap();
+      // ==================== 第十二步：发布结果 ====================
+      lidar_handler_->Publish();    // 发布激光雷达相关话题
+      if (cam_handler_) cam_handler_->Publish();  // 发布相机相关话题
+      PublishPath();        // 发布轨迹路径
+      PublishOdometry();    // 发布里程计信息
+      PublishHybridMap();   // 发布混合地图
 
+      // 将更新时间设为无穷大，防止重复更新
       update_time = std::numeric_limits<double>::infinity();
     }
   }
+  
+  // 清空同步包，准备接收下一帧数据
   sync_package_.clear();
 
-  return true;
+  return true;  // 处理成功
 }
 
 bool LIVO::IeskfUpdate(const Eigen::MatrixXf& h, const Eigen::VectorXf& r,
